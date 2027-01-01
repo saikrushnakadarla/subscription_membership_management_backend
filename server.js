@@ -3,14 +3,14 @@ const cron = require('node-cron');
 const app = require('./app');
 const env = require('./config/env');
 const { pool, closePool } = require('./config/db');
-const subscriptionService = require('./services/subscriptionService');
+const { expireOverdueSubscriptions } = require('./routes/renewalRoutes');
 
 let schedulerTask = null;
 let server = null;
 
 async function runExpirySweep(trigger) {
   try {
-    const result = await subscriptionService.expireOverdueSubscriptions();
+    const result = await expireOverdueSubscriptions();
     if (result.expired > 0) {
       // eslint-disable-next-line no-console
       console.log(`[scheduler:${trigger}] Expired ${result.expired} subscription(s).`);

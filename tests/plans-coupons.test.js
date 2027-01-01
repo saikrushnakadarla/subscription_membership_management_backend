@@ -9,7 +9,7 @@ const {
   purchasePlan,
   unique,
 } = require('./helpers');
-const { todayStr, addDays } = require('../utils/dates');
+const { todayStr, addDays } = require('../config/core');
 
 let admin;
 let customer;

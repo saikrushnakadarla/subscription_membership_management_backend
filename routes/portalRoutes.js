@@ -1,16 +1,185 @@
 const router = require('express').Router();
-const ctrl = require('../controllers/portalController');
-const invoiceCtrl = require('../controllers/invoiceController');
-const paymentCtrl = require('../controllers/paymentController');
-const { authenticate } = require('../middleware/auth');
-const { requireRole } = require('../middleware/authorize');
-const { validate } = require('../middleware/validate');
+const { pool } = require('../config/db');
+const {
+  asyncHandler,
+  sendSuccess,
+  validate,
+  authenticate,
+  requireRole,
+  getActor,
+  todayStr,
+  diffDays,
+  round2,
+  toNumber,
+} = require('../config/core');
+const {
+  listSubscriptionsByUser,
+  getSubscriptionDetail,
+  createSubscriptionRequest,
+} = require('./subscriptionRoutes');
+const { listRequestRows, createRequest, listRequests } = require('./requestRoutes');
+const { listInvoices, getInvoiceDetail, downloadInvoicePdf } = require('./invoiceRoutes');
+const {
+  listPayments,
+  getPaymentDetail,
+  downloadReceiptPdf,
+  listPaymentsByCustomer,
+} = require('./paymentRoutes');
+const { listActivePlans, getPublicPlan } = require('./planRoutes');
+const { validateForPlan } = require('./couponRoutes');
+const {
+  listNotifications,
+  listMine,
+  countMine,
+  markMineRead,
+  markAllMineRead,
+} = require('./notificationRoutes');
 const v = require('../validations/subscriptionValidation');
 const { publicPlansQuery } = require('../validations/planValidation');
 const { validateCouponSchema } = require('../validations/couponValidation');
 const { listPaymentsQuery, listInvoicesQuery } = require('../validations/paymentValidation');
 const { idParam, emptyQuery } = require('../validations/common');
 const { notificationsQuery } = require('../validations/miscValidation');
+
+/* ------------------------------------------------------------------ */
+/* Customer portal business logic                                      */
+/* ------------------------------------------------------------------ */
+
+async function listPortalSubscriptions(customerId, executor = pool) {
+  return listSubscriptionsByUser(executor, customerId, { limit: 100 });
+}
+
+async function getPortalDashboard(customerId, executor = pool) {
+  const today = todayStr();
+  const [subscriptions, payments, pendingRequests, notifications] = await Promise.all([
+    listSubscriptionsByUser(executor, customerId, { limit: 100 }),
+    listPaymentsByCustomer(executor, customerId),
+    listRequestRows(executor, { customer_id: customerId, status: 'pending', offset: 0, limit: 10 }),
+    listNotifications(customerId, { limit: 5 }, executor),
+  ]);
+
+  const active = subscriptions.find((s) => s.status === 'active') || null;
+  const pending = subscriptions.find((s) => s.status === 'pending') || null;
+  const current = active || pending || subscriptions[0] || null;
+
+  const countBy = (status) => subscriptions.filter((s) => s.status === status).length;
+  const outstanding = round2(
+    subscriptions
+      .filter((s) => ['pending', 'active', 'expired'].includes(s.status))
+      .reduce((sum, s) => sum + toNumber(s.balance_amount), 0)
+  );
+  const totalPaid = round2(payments.reduce((sum, p) => sum + toNumber(p.amount), 0));
+
+  return {
+    current_subscription: current,
+    active_subscription: active,
+    pending_subscription: pending,
+    stats: {
+      total_memberships: subscriptions.length,
+      active: countBy('active'),
+      pending: countBy('pending'),
+      expired: countBy('expired'),
+      cancelled: countBy('cancelled'),
+      outstanding_balance: outstanding,
+      total_paid: totalPaid,
+      days_remaining: active && active.expiry_date ? Math.max(0, diffDays(today, active.expiry_date) || 0) : null,
+      pending_requests: Number(pendingRequests.total),
+    },
+    recent_payments: payments.slice(0, 5),
+    pending_requests: pendingRequests.rows,
+    notifications: notifications.rows,
+    subscriptions,
+    today,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Handlers                                                            */
+/* ------------------------------------------------------------------ */
+
+const dashboard = asyncHandler(async (req, res) => sendSuccess(res, await getPortalDashboard(req.user.id)));
+
+const plans = asyncHandler(async (req, res) => sendSuccess(res, await listActivePlans(req.query)));
+
+const planDetail = asyncHandler(async (req, res) => sendSuccess(res, await getPublicPlan(req.params.id)));
+
+const validateCoupon = asyncHandler(async (req, res) => {
+  const data = await validateForPlan(req.body.code, req.body.plan_id, pool);
+  return sendSuccess(res, data, 'Coupon applied successfully.');
+});
+
+const createSubscription = asyncHandler(async (req, res) => {
+  const data = await createSubscriptionRequest(req.body, getActor(req));
+  return sendSuccess(res, data, 'Membership request submitted successfully.', 201);
+});
+
+const listPortalSubscriptionsHandler = asyncHandler(async (req, res) =>
+  sendSuccess(res, await listPortalSubscriptions(req.user.id))
+);
+
+const getSubscription = asyncHandler(async (req, res) => {
+  const data = await getSubscriptionDetail(req.params.id, pool, { customerId: req.user.id });
+  return sendSuccess(res, data);
+});
+
+const renewalRequest = asyncHandler(async (req, res) => {
+  const data = await createRequest(
+    req.user.id,
+    req.params.id,
+    { type: 'renewal', reason: req.body.reason },
+    getActor(req)
+  );
+  return sendSuccess(res, data, 'Renewal request submitted successfully.', 201);
+});
+
+const changePlanRequest = asyncHandler(async (req, res) => {
+  const data = await createRequest(
+    req.user.id,
+    req.params.id,
+    { type: 'change', requested_plan_id: req.body.requested_plan_id, reason: req.body.reason },
+    getActor(req)
+  );
+  return sendSuccess(res, data, 'Plan change request submitted successfully.', 201);
+});
+
+const cancellationRequest = asyncHandler(async (req, res) => {
+  const data = await createRequest(
+    req.user.id,
+    req.params.id,
+    { type: 'cancellation', reason: req.body.reason },
+    getActor(req)
+  );
+  return sendSuccess(res, data, 'Cancellation request submitted successfully.', 201);
+});
+
+const listRequestsHandler = asyncHandler(async (req, res) => {
+  const { rows, meta } = await listRequests({ ...req.query, customer_id: req.user.id }, pool);
+  return sendSuccess(res, rows, undefined, 200, meta);
+});
+
+const listInvoicesHandler = asyncHandler(async (req, res) => {
+  const { rows, meta } = await listInvoices(req.query, pool, { customerId: req.user.id });
+  return sendSuccess(res, rows, undefined, 200, meta);
+});
+
+const getInvoice = asyncHandler(async (req, res) => {
+  const data = await getInvoiceDetail(req.params.id, pool, { customerId: req.user.id });
+  return sendSuccess(res, data);
+});
+
+const listPaymentsHandler = asyncHandler(async (req, res) => {
+  const { rows, meta } = await listPayments(req.query, pool, { customerId: req.user.id });
+  return sendSuccess(res, rows, undefined, 200, meta);
+});
+
+const getPayment = asyncHandler(async (req, res) => {
+  const data = await getPaymentDetail(req.params.id, pool, { customerId: req.user.id });
+  return sendSuccess(res, data);
+});
+
+/* ------------------------------------------------------------------ */
+/* Routes                                                              */
+/* ------------------------------------------------------------------ */
 
 // Every portal endpoint requires a customer account; ownership is enforced in services.
 router.use(authenticate, requireRole('customer'));
@@ -25,7 +194,7 @@ router.use(authenticate, requireRole('customer'));
  *       200: { description: Dashboard payload }
  *       403: { $ref: '#/components/responses/Forbidden' }
  */
-router.get('/dashboard', validate({ query: emptyQuery }), ctrl.dashboard);
+router.get('/dashboard', validate({ query: emptyQuery }), dashboard);
 
 /**
  * @openapi
@@ -37,7 +206,7 @@ router.get('/dashboard', validate({ query: emptyQuery }), ctrl.dashboard);
  *     responses:
  *       200: { description: Active plans, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Plan' } } } } } } }
  */
-router.get('/plans', validate({ query: publicPlansQuery }), ctrl.plans);
+router.get('/plans', validate({ query: publicPlansQuery }), plans);
 
 /**
  * @openapi
@@ -50,7 +219,7 @@ router.get('/plans', validate({ query: publicPlansQuery }), ctrl.plans);
  *       200: { description: Plan, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Plan' } } } } } }
  *       404: { $ref: '#/components/responses/NotFound' }
  */
-router.get('/plans/:id', validate({ params: idParam, query: emptyQuery }), ctrl.planDetail);
+router.get('/plans/:id', validate({ params: idParam, query: emptyQuery }), planDetail);
 
 /**
  * @openapi
@@ -63,7 +232,7 @@ router.get('/plans/:id', validate({ params: idParam, query: emptyQuery }), ctrl.
  *       200: { description: Discount preview }
  *       422: { description: Coupon invalid / expired / limit reached, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
  */
-router.post('/coupons/validate', validate({ body: validateCouponSchema }), ctrl.validateCoupon);
+router.post('/coupons/validate', validate({ body: validateCouponSchema }), validateCoupon);
 
 /**
  * @openapi
@@ -81,8 +250,8 @@ router.post('/coupons/validate', validate({ body: validateCouponSchema }), ctrl.
  *       201: { description: Pending subscription }
  *       422: { description: Plan unavailable or invalid coupon }
  */
-router.get('/subscriptions', validate({ query: emptyQuery }), ctrl.listSubscriptions);
-router.post('/subscriptions', validate({ body: v.createSubscriptionSchema }), ctrl.createSubscription);
+router.get('/subscriptions', validate({ query: emptyQuery }), listPortalSubscriptionsHandler);
+router.post('/subscriptions', validate({ body: v.createSubscriptionSchema }), createSubscription);
 
 /**
  * @openapi
@@ -122,10 +291,10 @@ router.post('/subscriptions', validate({ body: v.createSubscriptionSchema }), ct
  *         201: { description: Pending cancellation request }
  *         409: { description: Duplicate or ineligible }
  */
-router.get('/subscriptions/:id', validate({ params: idParam, query: emptyQuery }), ctrl.getSubscription);
-router.post('/subscriptions/:id/renewal-request', validate({ params: idParam, body: v.renewalRequestBody }), ctrl.renewalRequest);
-router.post('/subscriptions/:id/change-plan-request', validate({ params: idParam, body: v.planChangeRequestBody }), ctrl.changePlanRequest);
-router.post('/subscriptions/:id/cancellation-request', validate({ params: idParam, body: v.cancellationRequestBody }), ctrl.cancellationRequest);
+router.get('/subscriptions/:id', validate({ params: idParam, query: emptyQuery }), getSubscription);
+router.post('/subscriptions/:id/renewal-request', validate({ params: idParam, body: v.renewalRequestBody }), renewalRequest);
+router.post('/subscriptions/:id/change-plan-request', validate({ params: idParam, body: v.planChangeRequestBody }), changePlanRequest);
+router.post('/subscriptions/:id/cancellation-request', validate({ params: idParam, body: v.cancellationRequestBody }), cancellationRequest);
 
 /**
  * @openapi
@@ -141,7 +310,7 @@ router.post('/subscriptions/:id/cancellation-request', validate({ params: idPara
  *     responses:
  *       200: { description: Paginated requests }
  */
-router.get('/requests', validate({ query: v.listRequestsQuery }), ctrl.listRequests);
+router.get('/requests', validate({ query: v.listRequestsQuery }), listRequestsHandler);
 
 /**
  * @openapi
@@ -171,9 +340,9 @@ router.get('/requests', validate({ query: v.listRequestsQuery }), ctrl.listReque
  *       responses:
  *         200: { description: PDF file, content: { application/pdf: { schema: { type: string, format: binary } } } }
  */
-router.get('/invoices', validate({ query: listInvoicesQuery }), ctrl.listInvoices);
-router.get('/invoices/:id', validate({ params: idParam, query: emptyQuery }), ctrl.getInvoice);
-router.get('/invoices/:id/pdf', validate({ params: idParam, query: emptyQuery }), invoiceCtrl.downloadPdf);
+router.get('/invoices', validate({ query: listInvoicesQuery }), listInvoicesHandler);
+router.get('/invoices/:id', validate({ params: idParam, query: emptyQuery }), getInvoice);
+router.get('/invoices/:id/pdf', validate({ params: idParam, query: emptyQuery }), downloadInvoicePdf);
 
 /**
  * @openapi
@@ -204,9 +373,9 @@ router.get('/invoices/:id/pdf', validate({ params: idParam, query: emptyQuery })
  *       responses:
  *         200: { description: PDF file, content: { application/pdf: { schema: { type: string, format: binary } } } }
  */
-router.get('/payments', validate({ query: listPaymentsQuery }), ctrl.listPayments);
-router.get('/payments/:id', validate({ params: idParam, query: emptyQuery }), ctrl.getPayment);
-router.get('/payments/:id/receipt', validate({ params: idParam, query: emptyQuery }), paymentCtrl.downloadReceipt);
+router.get('/payments', validate({ query: listPaymentsQuery }), listPaymentsHandler);
+router.get('/payments/:id', validate({ params: idParam, query: emptyQuery }), getPayment);
+router.get('/payments/:id/receipt', validate({ params: idParam, query: emptyQuery }), downloadReceiptPdf);
 
 /**
  * @openapi
@@ -221,10 +390,28 @@ router.get('/payments/:id/receipt', validate({ params: idParam, query: emptyQuer
  *     responses:
  *       200: { description: Notifications }
  */
-const notificationCtrl = require('../controllers/miscController');
-router.get('/notifications', validate({ query: notificationsQuery }), notificationCtrl.listNotifications);
-router.get('/notifications/unread-count', validate({ query: emptyQuery }), notificationCtrl.unreadCount);
-router.patch('/notifications/:id/read', validate({ params: idParam, query: emptyQuery }), notificationCtrl.markNotificationRead);
-router.post('/notifications/read-all', validate({ query: emptyQuery }), notificationCtrl.markAllNotificationsRead);
+router.get('/notifications', validate({ query: notificationsQuery }), listMine);
+router.get('/notifications/unread-count', validate({ query: emptyQuery }), countMine);
+router.patch('/notifications/:id/read', validate({ params: idParam, query: emptyQuery }), markMineRead);
+router.post('/notifications/read-all', validate({ query: emptyQuery }), markAllMineRead);
 
-module.exports = router;
+module.exports = {
+  router,
+  listPortalSubscriptions,
+  getPortalDashboard,
+  dashboard,
+  plans,
+  planDetail,
+  validateCoupon,
+  createSubscription,
+  listPortalSubscriptionsHandler,
+  getSubscription,
+  renewalRequest,
+  changePlanRequest,
+  cancellationRequest,
+  listRequestsHandler,
+  listInvoicesHandler,
+  getInvoice,
+  listPaymentsHandler,
+  getPayment,
+};

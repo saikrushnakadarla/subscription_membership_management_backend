@@ -1,6 +1,5 @@
 const PDFDocument = require('pdfkit');
-const { formatINR, round2 } = require('../utils/money');
-const { paymentMethodLabel } = require('../utils/labels');
+const { formatINR, round2, paymentMethodLabel } = require('./core');
 
 const COLORS = {
   ink: '#0F172A',

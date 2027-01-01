@@ -3,7 +3,7 @@ const app = require('../app');
 const env = require('../config/env');
 const { pool } = require('../config/db');
 const { seed } = require('../scripts/seed');
-const { todayStr, addDays } = require('../utils/dates');
+const { todayStr, addDays } = require('../config/core');
 
 const api = () => request(app);
 

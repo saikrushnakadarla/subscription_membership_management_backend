@@ -12,7 +12,7 @@ const {
   activeMembership,
   unique,
 } = require('./helpers');
-const { todayStr, addDays } = require('../utils/dates');
+const { todayStr, addDays } = require('../config/core');
 
 const binaryParser = (res, callback) => {
   const chunks = [];

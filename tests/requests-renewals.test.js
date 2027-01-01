@@ -11,7 +11,7 @@ const {
   unique,
 } = require('./helpers');
 const { pool } = require('../config/db');
-const { todayStr, addDays, calculateExpiry } = require('../utils/dates');
+const { todayStr, addDays, calculateExpiry } = require('../config/core');
 
 let admin;
 let customer;

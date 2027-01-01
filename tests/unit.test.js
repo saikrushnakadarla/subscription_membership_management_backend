@@ -6,9 +6,11 @@ const {
   diffDays,
   isValidDateStr,
   toMysqlDateTime,
-} = require('../utils/dates');
-const { round2, toNumber, formatINR } = require('../utils/money');
-const { computeDiscount } = require('../services/couponService');
+  round2,
+  toNumber,
+  formatINR,
+} = require('../config/core');
+const { computeDiscount } = require('../routes/couponRoutes');
 
 describe('date utilities', () => {
   test('addDays crosses month and year boundaries', () => {

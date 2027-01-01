@@ -102,18 +102,40 @@ A full SQL dump of the database (schema + data, including the accounts and setti
 
 For a clean install without any data, use `npm run db:setup` instead. The dump contains password hashes for the accounts that existed when it was taken — rotate passwords before using it in production.
 
-## 5. Project structure
+## 5. Project structure (route-centric architecture)
+
+The backend uses a **route-centric architecture**: each file in `routes/` is a self-contained feature module that owns its data-access SQL, business logic, request handlers, Express routes and OpenAPI JSDoc annotations. Cross-cutting infrastructure lives in `config/core.js` (`AppError`, HTTP envelopes, validation, JWT authentication/RBAC, SQL builders, date/money/label helpers) and `config/pdf.js`. There are deliberately no separate `controllers/`, `models/`, `services/`, `middleware/` or `utils/` folders, and no `src/` folder.
+
+Route modules import helper functions from each other along an acyclic dependency graph (for example `paymentRoutes` reuses subscription lifecycle helpers from `subscriptionRoutes` and invoice helpers from `invoiceRoutes`, while `portalRoutes` composes the customer-facing handlers). Every route file exports `{ router, ...helpers }`.
 
 ```
-app.js                    Express app (security, CORS, rate limits, Swagger, routes)
+app.js                    Express app (security, CORS, rate limits, Swagger, routes, inline error handlers)
 server.js                 listener, expiry scheduler, graceful shutdown
-config/                   env, db pool/transactions, swagger definition
-controllers/              HTTP layer (thin)
-middleware/               authenticate, authorize (permission/role), validate (Zod), error handler
-models/                   SQL per table/aggregate
-routes/                   Express routers + OpenAPI JSDoc annotations
-services/                 business logic (transactions live here)
-utils/                    dates, money, sequences, labels, http helpers
+config/
+  env.js                  environment configuration
+  db.js                   MySQL pool, exec helpers and withTransaction
+  core.js                 shared helpers: AppError, HTTP envelope, Zod validation, JWT auth/RBAC, SQL builders, dates, money, labels, months
+  pdf.js                  PDFKit invoice & receipt generators
+  swagger.js              OpenAPI definition (scans routes/*.js)
+routes/                   Self-contained feature modules (SQL + business logic + handlers + routes + OpenAPI docs)
+  index.js                mounts every router and GET /health
+  authRoutes.js           registration, login, profile, password
+  userRoutes.js           staff accounts
+  roleRoutes.js           roles & permission catalogue
+  customerRoutes.js       customers with subscription/payment summary
+  planRoutes.js           membership plans & features
+  couponRoutes.js         coupons, discount calculation & redemptions
+  subscriptionRoutes.js   subscription lifecycle, per-event invoices, history, expiry sweep
+  requestRoutes.js        renewal / upgrade / downgrade / cancellation requests
+  renewalRoutes.js        renewal tracking, summary, manual expiry sweep
+  paymentRoutes.js        manually recorded payments & receipts
+  invoiceRoutes.js        invoices & PDF
+  portalRoutes.js         customer portal (dashboard, plans, subscriptions, requests, invoices, payments, notifications)
+  dashboardRoutes.js      admin dashboard statistics & charts
+  reportRoutes.js         reports & analytics
+  settingsRoutes.js       business rules / settings (also serves /settings/audit-logs)
+  notificationRoutes.js   in-app notifications
+  auditRoutes.js          audit trail
 validations/              Zod schemas per module
 database/
   migrations/             numbered .sql files, e.g. 001_initial_schema.sql (17 tables, see §6)
